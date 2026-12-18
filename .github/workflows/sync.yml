@@ -8,9 +8,9 @@ on:
 env:
   # ⚠️ FILL IN: upstream repo you want to sync content from (owner/name)
   # Must be the repo that contains repos/repos*.json + the kernel sources.
-  UPSTREAM_REPO: 'owner/upstream-repo'
+  UPSTREAM_REPO: 'Nova-Kernels/kernel_xiaomi_mt6785'
   UPSTREAM_BRANCH: 'main'
-  TARGET_BRANCH: 'main'
+  TARGET_BRANCH: 'master'
 
 concurrency:
   group: sync-${{ github.ref }}
