@@ -5,18 +5,20 @@ env:
 
 on:
   workflow_call:
-    inputs:
-      from_ci:
-        type: boolean
-        required: false
-        default: true
-
   workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   Set-repos:
     name: "🐂 Parse repos.json"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
     outputs:
       repos: ${{ steps.generate-matrix.outputs.repos }}
       builddate: ${{ steps.generate-builddate.outputs.builddate }}
@@ -24,7 +26,14 @@ jobs:
       release_name: ${{ steps.generate-tag.outputs.release_name }}
     steps:
       - name: "😄 Checkout"
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
+
+      - name: "✅ Sanity check (repos/*.json must exist)"
+        run: |
+          if [ ! -d "repos" ] || ! ls repos/repos*.json >/dev/null 2>&1; then
+            echo "::error:: repos/repos*.json not found. Run sync.yml first to populate this repo."
+            exit 1
+          fi
 
       - name: "😆 Generate Matrix"
         id: generate-matrix
@@ -32,30 +41,40 @@ jobs:
           echo "repos<<EOF" >> $GITHUB_OUTPUT
           jq -s '[.[][]]' repos/repos*.json >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
-          
+
       - name: "⏰ Set builddate"
         id: generate-builddate
         run: echo "builddate=$(date +'%Y%m%d')" >> $GITHUB_OUTPUT
-        
+
       - name: "🏷️ Generate Tag Name"
         id: generate-tag
         run: |
-          # Get the latest commit hash (short)
           SHORT_SHA=$(git rev-parse --short HEAD)
           BUILD_DATE=$(date +'%Y%m%d')
-          
-          # Try to get version from kernel source or use date-based version
           TAG_NAME="v${BUILD_DATE}-${SHORT_SHA}"
           RELEASE_NAME="Kernel Build ${BUILD_DATE} (${SHORT_SHA})"
-          
           echo "tag_name=${TAG_NAME}" >> $GITHUB_OUTPUT
           echo "release_name=${RELEASE_NAME}" >> $GITHUB_OUTPUT
 
+      - name: "🚮 Clear older runs (build.yml only, once per run)"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # -w build.yml → ONLY delete runs of this workflow (was deleting sync/others before)
+          # -L 100 → cap API calls; tail -n+10 → keep 9 most recent
+          gh run list -w build.yml -L 100 --json databaseId \
+            -q '.[].databaseId' | tail -n+10 | \
+            xargs -I{} gh api "repos/$GITHUB_REPOSITORY/actions/runs/{}" -X DELETE || :
+
   Build-Kernel:
-    name: "🐎 Build kernel"
+    name: "🐎 Build kernel (${{ matrix.repos.kernelSource.name }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     needs:
       - Set-repos
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -64,7 +83,9 @@ jobs:
       WORKSPACE: ${{ github.workspace }}
       builddate: "${{ needs.Set-repos.outputs.builddate }}"
 
-      KNAME: ${{ matrix.repos.kernelName }}
+      KERNEL_NAME: ${{ matrix.repos.kernelSource.name }}
+      KERNEL_REPO: ${{ matrix.repos.kernelSource.repo }}
+      KERNEL_BRANCH: ${{ matrix.repos.kernelSource.branch }}
       KERNEL_DEVICE: ${{ matrix.repos.kernelSource.device }}
       DEFCONFIG_NAME: ${{ matrix.repos.kernelSource.defconfig }}
 
@@ -75,244 +96,291 @@ jobs:
       release: ${{ matrix.repos.AnyKernel3.release }}
 
     steps:
-      - name: "🟣 Set Kernel Variables"
+      - name: "🟣 Load matrix JSON into env"
         run: |
-          echo "KERNEL_NAME=${{ matrix.repos.kernelSource.name }}" >> $GITHUB_ENV
-          echo "KERNEL_REPO=${{ matrix.repos.kernelSource.repo }}" >> $GITHUB_ENV
-          echo "KERNEL_BRANCH=${{ matrix.repos.kernelSource.branch }}" >> $GITHUB_ENV
-
           echo "toolchains=$(echo '${{ toJSON(matrix.repos.toolchains) }}' | jq -c)" >> $GITHUB_ENV
           echo "params=$(echo '${{ toJSON(matrix.repos.params) }}' | jq -c)" >> $GITHUB_ENV
           echo "THREAD=$(nproc --all)" >> $GITHUB_ENV
 
       - name: "⭐ Install prerequisites"
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi libssl-dev libfl-dev
-          sudo apt-get install -y curl git ftp lftp wget libarchive-tools ccache
-          sudo apt-get install -y zip unzip tar gzip bzip2 rar unrar
-          sudo apt-get install -y checkinstall libncursesw5-dev libsqlite3-dev tk-dev libgdbm-dev libc6-dev libbz2-dev libffi-dev
-          wget https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
-          tar -xvf Python-2.7.18.tgz
-          cd Python-2.7.18
-          ./configure
-          make -j$(nproc)
-          sudo make install
-          curl https://bootstrap.pypa.io/pip/2.7/get-pip.py -o get-pip.py
-          sudo python2.7 get-pip.py
-          sudo update-alternatives --install /usr/bin/python python /usr/local/lib/python2.7 1
-          sudo update-alternatives --install /usr/bin/python python /usr/bin/python3 2 || true
-          cd ..
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential bc \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            libssl-dev libfl-dev \
+            curl git wget libarchive-tools ccache \
+            zip unzip tar gzip bzip2 xz-utils \
+            rsync
 
-      - name: "🚮 Clear older runs"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh run list -L400 --json databaseId -q '.[].databaseId' | tail -n+5 | xargs -IID gh api "repos/$GITHUB_REPOSITORY/actions/runs/ID" -X DELETE || :
+          # NOTE: legacy Python 2.7 has been REMOVED.
+          # Modern kernels (4.14+) build fine with python3 (the default on ubuntu-latest).
+          # On ubuntu-24.04, building python 2.7 from source fails because it needs
+          # OpenSSL 1.1, but the runner ships OpenSSL 3.0.
+          #
+          # If your kernel's scripts actually require python 2, pick one:
+          #   a) Change `runs-on` to `ubuntu-22.04` (python 2.7 still builds there)
+          #   b) Re-add the python 2.7 build steps below (cache it, it's slow)
+          #
+          #   cd "$RUNNER_TEMP"
+          #   wget -q https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
+          #   tar xzf Python-2.7.18.tgz && cd Python-2.7.18
+          #   ./configure --prefix="$HOME/.local" >/dev/null
+          #   make -j"$(nproc)" >/dev/null 2>&1 || true
+          #   make install >/dev/null
+          #   ln -sf "$HOME/.local/bin/python2.7" "$HOME/.local/bin/python"
+          #   echo "$HOME/.local/bin" >> $GITHUB_PATH
 
       - name: "🚄 Create cache key from `repos`"
         if: ${{ env.ccache == 'true' }}
         id: ccache_key
         run: |
-          ccache -o compression=false -o cache_dir=$HOME/.ccache
+          ccache -o compression=true -o cache_dir=$HOME/.ccache || true
+          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
+          echo "CCACHE_SLOPPINESS=time_macros,file_macro,include_file_mtime,include_file_ctime" >> $GITHUB_ENV
+          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
           echo "CACHE_KEY=$(echo -n '${{ toJSON(matrix.repos) }}' | base64 -w 0 | cut -c -48)" >> $GITHUB_OUTPUT
 
       - name: "🚅 Cache ccache files"
         if: ${{ env.ccache == 'true' }}
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: |
             ~/.ccache
             ${{ env.OUT_DIR }}
           key: ccache-${{ env.KERNEL_NAME }}-${{ steps.ccache_key.outputs.CACHE_KEY }}-${{ env.builddate }}
           restore-keys: |
-            ccache-${{ env.KERNEL_NAME }}-${{ steps.ccache_key.outputs.CACHE_KEY }}-${{ env.builddate }}
+            ccache-${{ env.KERNEL_NAME }}-${{ steps.ccache_key.outputs.CACHE_KEY }}-
+            ccache-${{ env.KERNEL_NAME }}-
 
       - name: "⏰ Setup Anykernel3"
         env:
-          params: "${{ toJSON(matrix.repos.AnyKernel3) }}"
+          AK_PARAMS: "${{ toJSON(matrix.repos.AnyKernel3) }}"
         run: |
-          ANYKERNEL_REPO=$(echo $params | jq -r ".repo")
-          ANYKERNEL_BRANCH=$(echo $params | jq -r ".branch")
-          git clone --recursive --depth=1 -j $(nproc) --branch $ANYKERNEL_BRANCH $ANYKERNEL_REPO AnyKernel3
-
-          echo "🤔 Setup Anykernel3 => ($ANYKERNEL_REPO)"
+          set -euo pipefail
+          ANYKERNEL_REPO=$(echo "$AK_PARAMS" | jq -r '.repo')
+          ANYKERNEL_BRANCH=$(echo "$AK_PARAMS" | jq -r '.branch')
+          git clone --recursive --depth=1 -j "$(nproc)" --branch "$ANYKERNEL_BRANCH" \
+            "$ANYKERNEL_REPO" AnyKernel3
+          echo "🤔 AnyKernel3 => ($ANYKERNEL_REPO @ $ANYKERNEL_BRANCH)"
 
       - name: "🌟 Clone kernel source => (${{ env.KERNEL_REPO }})"
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          git clone --recursive --depth=1 -j $(nproc) --branch $KERNEL_BRANCH https://x-access-token:${{ secrets.GH_PAT }}@github.com/Nova-Kernels/kernel_xiaomi_mt6785 $KERNEL_NAME
-          echo -e "\n⚠️ Kernel is at commit: $(git -C $KERNEL_NAME rev-parse HEAD)\n"
+          set -euo pipefail
 
-          echo "🤔 Clone kernel source => ($KERNEL_REPO)"
+          # Uses $KERNEL_REPO / $KERNEL_BRANCH from the matrix — NOT a hardcoded URL.
+          # If GH_PAT is set, authenticate via extraHeader (token never appears in logs
+          # or in `git remote -v`). If not set, plain public clone.
+          if [ -n "${GH_PAT}" ]; then
+            git -c http.extraHeader="Authorization: Bearer ${GH_PAT}" \
+              clone --recursive --depth=1 --single-branch \
+              --filter=blob:none \
+              --branch "${KERNEL_BRANCH}" \
+              "${KERNEL_REPO}" "${KERNEL_NAME}"
+          else
+            git clone --recursive --depth=1 --single-branch \
+              --filter=blob:none \
+              --branch "${KERNEL_BRANCH}" \
+              "${KERNEL_REPO}" "${KERNEL_NAME}"
+          fi
+
+          echo "⚠️ Kernel is at commit: $(git -C "$KERNEL_NAME" rev-parse HEAD)"
 
       - name: "💫 Get toolchains"
         run: |
-          toolchains_num="$(echo $toolchains | jq 'length')"
-          echo "🤔 There is $toolchains_num defined toolchains."
-          for ((i=0;i<toolchains_num;i++)); do
-            toolchain_name=$(echo $toolchains | jq -r ".[$i].name")
-            # Github
-            toolchain_repo=$(echo $toolchains | jq -r ".[$i].repo")
-            toolchain_branch=$(echo $toolchains | jq -r ".[$i].branch")
-            # From archive
-            toolchain_url=$(echo $toolchains | jq -r ".[$i].url")
+          set -euo pipefail
+          toolchains_num=$(echo "$toolchains" | jq 'length')
+          echo "🤔 $toolchains_num toolchain(s) defined."
 
-            echo $toolchain_url
-            if [ -z "${toolchain_url:-}" ] || [ "$toolchain_url" = "null" ];  then
-              git clone --recursive --depth=1 -j $(nproc) --branch $toolchain_branch $toolchain_repo $toolchain_name
-              echo "🤔 Clone $toolchain_name => ($toolchain_repo)"
+          for ((i=0; i<toolchains_num; i++)); do
+            tname=$(echo "$toolchains" | jq -r ".[$i].name")
+            trepo=$(echo "$toolchains" | jq -r ".[$i].repo // empty")
+            tbranch=$(echo "$toolchains" | jq -r ".[$i].branch // empty")
+            turl=$(echo "$toolchains" | jq -r ".[$i].url // empty")
+
+            if [ -z "$turl" ]; then
+              git clone --recursive --depth=1 -j "$(nproc)" --branch "$tbranch" "$trepo" "$tname"
+              echo "🤔 Cloned $tname => $trepo"
             else
-              wget "$toolchain_url"
-              filename="${toolchain_url##*/}"
-              mkdir -p $toolchain_name
-              case "$filename" in
-                *.zip)
-                  unzip -d $toolchain_name "$filename"
-                  ;;
-                *.tar)
-                  tar xvf "$filename" -C $toolchain_name
-                  ;;
-                *.tar.gz)
-                  tar zxvf "$filename" -C $toolchain_name
-                  ;;
-                *.rar)
-                  unrar x "$filename" $toolchain_name
-                  ;;
-                *)
-                  echo "unknown file type: $filename"
-                  ;;
+              wget -q "$turl"
+              fname="${turl##*/}"
+              mkdir -p "$tname"
+              case "$fname" in
+                *.zip)    unzip -q -d "$tname" "$fname" ;;
+                *.tar)    tar xf "$fname" -C "$tname" ;;
+                *.tar.gz) tar zxf "$fname" -C "$tname" ;;
+                *.tar.xz) tar xJf "$fname" -C "$tname" ;;
+                *.rar)    unrar x "$fname" "$tname" ;;
+                *) echo "unknown archive type: $fname"; exit 1 ;;
               esac
+              rm -f "$fname"
             fi
 
-            jq -r ".[$i].binPath[] | tostring" <<< "$toolchains" | while read -r bin_path; do
-              echo "$WORKSPACE/$toolchain_name/$bin_path" >> $GITHUB_PATH
+            jq -r ".[$i].binPath[]? | tostring" <<< "$toolchains" | while read -r bin_path; do
+              echo "$WORKSPACE/$tname/$bin_path" >> $GITHUB_PATH
             done
           done
 
-      - name: "😎 Set args"
+      - name: "😎 Set args (saved to file as a proper bash array)"
         id: generate-args
         run: |
-          echo "🤔 PATH Variable: $PATH"
+          set -euo pipefail
 
-          ARCH=$(echo $params | jq -r ".ARCH")
-          CC=$(echo $params | jq -r ".CC")
+          ARCH=$(jq -r '.ARCH // empty' <<< "$params")
+          CC=$(jq -r '.CC // empty' <<< "$params")
 
-          args="-j${{ env.THREAD }}"
-          if [ -n "${{ env.OUT_DIR }}" ]; then
-            mkdir -p ${{ env.OUT_DIR }} && args="$args O=${{ env.OUT_DIR }}"
+          ARGS=(-j"${THREAD}")
+          if [ -n "${OUT_DIR:-}" ]; then
+            mkdir -p "$OUT_DIR"
+            ARGS+=("O=$OUT_DIR")
           fi
           if [ -n "$ARCH" ]; then
-            args="$args ARCH=$ARCH"
+            ARGS+=("ARCH=$ARCH")
           fi
           if [ -n "$CC" ]; then
-
-            if [[ "$CC" == *"/"* ]]; then
-              CC=${{ env.WORKSPACE }}/$CC
+            if [[ "$CC" == *"/"* && "$CC" != /* ]]; then
+              CC="$WORKSPACE/$CC"
             fi
-
-            if [ ${{ env.ccache }} = true ]; then
-              args="$args CC=\"ccache $CC\""
+            if [ "$ccache" = "true" ]; then
+              ARGS+=("CC=ccache $CC")
             else
-              args="$args CC=$CC"
+              ARGS+=("CC=$CC")
             fi
           fi
-          while read -r externalCommand; do
-            key=$(echo "$externalCommand" | cut -d= -f1)
-            value=$(echo "$externalCommand" | cut -d= -f2)
-            if [[ "$value" == *"/"* ]]; then
-              value="${{ env.WORKSPACE }}/$value"
-            fi
-            args="$args $key=$value"
-          done < <(jq -r '.externalCommand | to_entries[] | "\(.key)=\(.value)"' <<< "$params")
 
-          echo "🤔 $args"
+          # externalCommand entries (key=value)
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            key="${line%%=*}"
+            value="${line#*=}"
+            if [[ "$value" == *"/"* && "$value" != /* ]]; then
+              value="$WORKSPACE/$value"
+            fi
+            ARGS+=("$key=$value")
+          done < <(jq -r '.externalCommand // {} | to_entries[] | "\(.key)=\(.value)"' <<< "$params")
+
+          # Serialize array to a sourceable file using printf %q for correct quoting
+          ARG_FILE="$RUNNER_TEMP/make-args.sh"
+          {
+            echo 'MAKE_ARGS=('
+            printf '  %q\n' "${ARGS[@]}"
+            echo ')'
+          } > "$ARG_FILE"
+
+          echo "🤔 Args file ($ARG_FILE):"
+          cat "$ARG_FILE"
+
           echo "ARCH=$ARCH" >> $GITHUB_OUTPUT
-          echo "args=$args" >> $GITHUB_OUTPUT
+          echo "args_file=$ARG_FILE" >> $GITHUB_OUTPUT
 
       - name: "😋 Integrate KernelSU"
         id: integrate-kernelsu
         working-directory: ${{ env.KERNEL_NAME }}
         env:
-          arch: ${{ steps.generate-args.outputs.ARCH }}
+          ARCH_FROM_ARGS: ${{ steps.generate-args.outputs.ARCH }}
         if: ${{ env.withKernelSU == 'true' }}
         run: |
-          if [ -d "./KernelSU" ]; then
-            rm -rf "./KernelSU"
-          fi
-          if [ -d "./KernelSU-Next" ]; then
-            rm -rf "./KernelSU-Next"
-          fi
-          if [ -d "./drivers/kernelsu" ]; then
-            rm -rf "./drivers/kernelsu"
-          fi
+          set -euo pipefail
+
+          rm -rf ./KernelSU ./KernelSU-Next ./drivers/kernelsu
 
           curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s main
-
           rm -rf KernelSU
 
           if [ "$withSUSFS" = "true" ]; then
-            git clone --recursive -j $(nproc) --branch legacy-susfs-v2 https://github.com/sidex15/KernelSU-Next KernelSU
+            git clone --recursive --depth=1 -j "$(nproc)" \
+              --branch legacy-susfs-v2 \
+              https://github.com/sidex15/KernelSU-Next KernelSU
           else
-            git clone --recursive -j $(nproc) --branch legacy https://github.com/KernelSU-Next/KernelSU-Next KernelSU
+            git clone --recursive --depth=1 -j "$(nproc)" \
+              --branch legacy \
+              https://github.com/KernelSU-Next/KernelSU-Next KernelSU
           fi
 
-          KERNELSU_VERSION=$(git -C KernelSU describe --abbrev=0 --tags)
+          KERNELSU_VERSION=$(git -C KernelSU describe --abbrev=0 --tags 2>/dev/null || echo "unknown")
+          echo "KERNELSU_VERSION=$KERNELSU_VERSION" >> $GITHUB_OUTPUT
+          echo "💡 KernelSU version: $KERNELSU_VERSION"
 
-          echo -e "\n💡 KernelSU version: $KERNELSU_VERSION\n"
-
-          echo -e "KERNELSU_VERSION=$KERNELSU_VERSION" >> $GITHUB_OUTPUT
-
-          sed -i 's/# CONFIG_KSU is not set/CONFIG_KSU=y/' arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
-          sed -i 's/# CONFIG_KSU_MANUAL_HOOK is not set/CONFIG_KSU_MANUAL_HOOK=y/' arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
+          DEFCFG="arch/${ARCH_FROM_ARGS}/configs/${DEFCONFIG_NAME}"
+          sed -i 's/# CONFIG_KSU is not set/CONFIG_KSU=y/' "$DEFCFG"
+          sed -i 's/# CONFIG_KSU_MANUAL_HOOK is not set/CONFIG_KSU_MANUAL_HOOK=y/' "$DEFCFG"
           if [ "$withSUSFS" = "true" ]; then
-            sed -i 's/# CONFIG_KSU_SUSFS is not set/CONFIG_KSU_SUSFS=y/' arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
+            sed -i 's/# CONFIG_KSU_SUSFS is not set/CONFIG_KSU_SUSFS=y/' "$DEFCFG"
           fi
-
-          cat arch/${{ env.arch }}/configs/${{ env.DEFCONFIG_NAME }}
 
       - name: "👍 Make defconfig"
         working-directory: ${{ env.KERNEL_NAME }}
         env:
-          args: ${{ steps.generate-args.outputs.args }}
-          arch: ${{ steps.generate-args.outputs.ARCH }}
+          ARGS_FILE: ${{ steps.generate-args.outputs.args_file }}
         run: |
-          echo "PATH Variable: $PATH"
-          make ${{ env.args }} ${{ env.DEFCONFIG_NAME }}
+          set -euo pipefail
+          source "$ARGS_FILE"
+          echo "🤔 make ${MAKE_ARGS[*]} $DEFCONFIG_NAME"
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG_NAME"
+
+      - name: "🧹 Strip debug bloat (biggest build-time win)"
+        working-directory: ${{ env.KERNEL_NAME }}
+        run: |
+          set -euo pipefail
+          CFG="${OUT_DIR:-.}/.config"
+          [ -f "$CFG" ] || CFG="$DEFCONFIG_NAME-path"   # fallback no-op
+          if [ -f "${OUT_DIR}/.config" ]; then
+            ./scripts/config --file "${OUT_DIR}/.config" \
+              -d DEBUG_INFO -d DEBUG_INFO_DWARF5 -d DEBUG_INFO_BTF \
+              -d KALLSYMS_ALL -d KASAN -d UBSAN -d LOCKDEP \
+              -d MODULE_SIG -d MODULE_SIG_ALL || true
+            source "${{ steps.generate-args.outputs.args_file }}"
+            make "${MAKE_ARGS[@]}" olddefconfig
+          fi
 
       - name: "🎶 Build kernel"
         working-directory: ${{ env.KERNEL_NAME }}
         env:
-          args: ${{ steps.generate-args.outputs.args }}
+          ARGS_FILE: ${{ steps.generate-args.outputs.args_file }}
         run: |
-          echo "PATH Variable: $PATH"
-          make ${{ env.args }}
+          set -euo pipefail
+          source "$ARGS_FILE"
+          echo "🤔 make ${MAKE_ARGS[*]} Image.gz"
+          make "${MAKE_ARGS[@]}" Image.gz
+          echo "--- build artifacts ---"
+          ls -lh "${OUT_DIR}/arch/${ARCH}/boot/" 2>/dev/null || true
 
       - name: "❤️ Pack AnyKernel3.zip"
         if: ${{ env.useAnykernel == 'true' }}
         env:
-          arch: ${{ steps.generate-args.outputs.ARCH }}
-          anykernel: "${{ env.WORKSPACE }}/${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}_${{ env.builddate }}${{ env.withKernelSU == 'true' && format('_KernelSU_{0}', steps.integrate-kernelsu.outputs.KERNELSU_VERSION) || '' }}"
+          ARCH_FROM_ARGS: ${{ steps.generate-args.outputs.ARCH }}
+          KSU_VERSION: ${{ steps.integrate-kernelsu.outputs.KERNELSU_VERSION }}
         run: |
-          ls -al
+          set -euo pipefail
 
-          if [ -e "${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image.gz" ]; then
-            cp -f ${{ env.OUT_DIR }}/arch/${{ env.arch }}/boot/Image.gz ./AnyKernel3/
+          SUFFIX=""
+          if [ "$withKernelSU" = "true" ]; then
+            SUFFIX="_KernelSU_${KSU_VERSION:-unknown}"
           fi
+          OUT_NAME="${WORKSPACE}/${KERNEL_DEVICE}-${KERNEL_NAME}_${builddate}${SUFFIX}"
 
-          cd AnyKernel3/
-          zip -q -r "${{ env.anykernel }}.zip" *
+          IMG="${OUT_DIR}/arch/${ARCH_FROM_ARGS}/boot/Image.gz"
+          if [ ! -f "$IMG" ]; then
+            echo "::error:: Expected Image.gz at $IMG but it wasn't produced."
+            echo "         Try changing the make target from 'Image.gz' to 'Image' or 'all'."
+            exit 1
+          fi
+          cp -f "$IMG" ./AnyKernel3/
+          (cd AnyKernel3 && zip -q -r "${OUT_NAME}.zip" .)
+          echo "✅ Packed: ${OUT_NAME}.zip"
 
-      - name: "💾 Upload AnyKernel3 image => (${{ env.builddate }})"
-        uses: actions/upload-artifact@v7
+      - name: "💾 Upload AnyKernel3 image"
+        uses: actions/upload-artifact@v4
         if: ${{ env.useAnykernel == 'true' }}
         with:
-          name: "${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}_${{ env.builddate }}${{ env.withKernelSU == 'true' && format('_KernelSU_{0}', steps.integrate-kernelsu.outputs.KERNELSU_VERSION) || '' }}"
-          path: AnyKernel3/*
+          name: "${{ env.KERNEL_DEVICE }}-${{ env.KERNEL_NAME }}_${{ env.builddate }}"
+          path: AnyKernel3/*.zip
 
       - name: "📦 Upload kernel image for release"
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         if: ${{ env.useAnykernel == 'true' && env.release == 'true' }}
         with:
           name: "kernel-artifacts-${{ matrix.repos.kernelSource.device }}"
@@ -322,9 +390,12 @@ jobs:
   Create-Release:
     name: "🚀 Create GitHub Release"
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs:
       - Set-repos
       - Build-Kernel
+    permissions:
+      contents: write
     if: ${{ always() && contains(needs.*.result, 'success') && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     steps:
       - name: "📥 Download all kernel artifacts"
@@ -335,49 +406,35 @@ jobs:
           merge-multiple: true
 
       - name: "📝 Generate release notes"
-        id: release-notes
         run: |
-          echo "## Kernel Build Release" > release_notes.md
-          echo "" >> release_notes.md
-          echo "### Build Information" >> release_notes.md
-          echo "- Build Date: ${{ needs.Set-repos.outputs.builddate }}" >> release_notes.md
-          echo "- Triggered by: ${{ github.actor }}" >> release_notes.md
-          echo "- Commit: ${{ github.sha }}" >> release_notes.md
-          echo "- Repository: ${{ github.repository }}" >> release_notes.md
-          echo "" >> release_notes.md
-          echo "### Download" >> release_notes.md
-          echo "Download the kernel ZIP files attached to this release." >> release_notes.md
-          echo "" >> release_notes.md
-          echo "### Included Kernels" >> release_notes.md
-          
-          if [ -d "./artifacts" ]; then
-            for file in ./artifacts/*.zip; do
-              if [ -f "$file" ]; then
-                filename=$(basename "$file")
-                echo "- \`$filename\`" >> release_notes.md
-              fi
-            done
-          else
-            echo "No kernel artifacts found." >> release_notes.md
-          fi
-          
-          echo "" >> release_notes.md
-          echo "---" >> release_notes.md
-          echo "Built with ❤️ using GitHub Actions"
-
-      - name: "🔍 Check if tag exists"
-        id: check-tag
-        run: |
-          TAG="${{ needs.Set-repos.outputs.tag_name }}"
-          if git ls-remote --tags origin | grep -q "refs/tags/${TAG}$"; then
-            echo "tag_exists=true" >> $GITHUB_OUTPUT
-          else
-            echo "tag_exists=false" >> $GITHUB_OUTPUT
-          fi
+          set -euo pipefail
+          {
+            echo "## Kernel Build Release"
+            echo ""
+            echo "### Build Information"
+            echo "- Build Date: ${{ needs.Set-repos.outputs.builddate }}"
+            echo "- Triggered by: ${{ github.actor }}"
+            echo "- Commit: ${{ github.sha }}"
+            echo "- Repository: ${{ github.repository }}"
+            echo ""
+            echo "### Included Kernels"
+            if [ -d "./artifacts" ]; then
+              for f in ./artifacts/*.zip; do
+                [ -f "$f" ] || continue
+                echo "- \`$(basename "$f")\`"
+              done
+            else
+              echo "No kernel artifacts found."
+            fi
+            echo ""
+            echo "---"
+            echo "Built with ❤️ using GitHub Actions"
+          } > release_notes.md
+          cat release_notes.md
 
       - name: "🚀 Create/Update Release"
         id: create-release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           name: "${{ needs.Set-repos.outputs.release_name }}"
           tag_name: "${{ needs.Set-repos.outputs.tag_name }}"
@@ -385,14 +442,12 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: false
-          files: |
-            ./artifacts/*.zip
+          files: ./artifacts/*.zip
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: "✅ Release created successfully"
-        if: steps.create-release.outcome == 'success'
+      - name: "✅ Done"
         run: |
-          echo "🎉 Release created: ${{ needs.Set-repos.outputs.tag_name }}"
-          echo "🔗 URL: ${{ steps.create-release.outputs.url }}"
+          echo "🎉 Release: ${{ needs.Set-repos.outputs.tag_name }}"
+          echo "🔗 ${{ steps.create-release.outputs.url }}"

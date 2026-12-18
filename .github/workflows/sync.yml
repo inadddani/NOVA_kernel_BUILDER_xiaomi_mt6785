@@ -2,139 +2,159 @@ name: Sync upstream
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 */12 * * *'   # every 12h; bump to weekly (0 4 * * 0) to save minutes
   workflow_dispatch:
 
 env:
-  TARGET_WORKFLOW: 'build.yml'
-  TRIGGER_ONLY_ON_CHANGES: 'true'
+  # ⚠️ FILL IN: upstream repo you want to sync content from (owner/name)
+  # Must be the repo that contains repos/repos*.json + the kernel sources.
+  UPSTREAM_REPO: 'owner/upstream-repo'
+  UPSTREAM_BRANCH: 'main'
+  TARGET_BRANCH: 'main'
+
+concurrency:
+  group: sync-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
-      pull-requests: write
-    
     outputs:
-      pushed: ${{ steps.check-push.outputs.pushed }}
-    
+      pushed: ${{ steps.push.outputs.pushed }}
     steps:
-      - name: Checkout repository
+      - name: "😄 Checkout"
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           token: ${{ secrets.GITHUB_TOKEN }}
-      
-      - name: Get upstream repository info
-        id: get-upstream
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { data: repo } = await github.rest.repos.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo
-            });
-            
-            if (repo.fork && repo.parent) {
-              core.setOutput('upstream_repo', repo.parent.full_name);
-              core.setOutput('upstream_branch', repo.parent.default_branch);
-            } else {
-              core.setOutput('upstream_repo', context.repo.owner + '/' + context.repo.repo);
-              core.setOutput('upstream_branch', repo.default_branch);
-            }
-      
-      - name: Configure Git
+
+      - name: "🔧 Configure git"
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-      
-      - name: Add remote repository as upstream
+
+      - name: "📥 Download upstream (public, then token fallback)"
+        id: download
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          git remote add upstream https://github.com/${{ steps.get-upstream.outputs.upstream_repo }}
-          git fetch upstream ${{ steps.get-upstream.outputs.upstream_branch }}
-      
-      - name: Merge from remote repository (keep our files on conflicts)
-        id: merge
-        run: |
-          echo "🔄 Syncing from ${{ steps.get-upstream.outputs.upstream_repo }}:${{ steps.get-upstream.outputs.upstream_branch }} to current repository..."
-          
-          if git merge --no-commit --no-ff upstream/${{ steps.get-upstream.outputs.upstream_branch }}; then
-            echo "✅ Merge successful, no conflicts"
-            echo "has_changes=true" >> $GITHUB_OUTPUT
+          set -euo pipefail
+
+          if [ -n "${GH_PAT}" ]; then
+            echo "ℹ️ GH_PAT is set — will use it for the fallback attempt"
           else
-            echo "⚠️ Conflicts detected! Keeping our files..."
-            
-            CONFLICT_FILES=$(git diff --name-only --diff-filter=U)
-            
-            if [ -z "$CONFLICT_FILES" ]; then
-              echo "❌ No conflicted files found, but merge failed"
-              git merge --abort
-              echo "has_changes=false" >> $GITHUB_OUTPUT
-              exit 0
-            fi
-            
-            for file in $CONFLICT_FILES; do
-              echo "  🛡️ Keeping our file: $file"
-              git checkout --ours "$file" 2>/dev/null || true
-              git add "$file"
-            done
-            
-            echo "✅ Conflicts resolved in favor of our files"
-            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "ℹ️ GH_PAT is NOT set — public-only mode (that's fine for public upstreams)"
           fi
 
-      - name: Exclude .github folder from commit
+          PUB="https://github.com/${UPSTREAM_REPO}/archive/refs/heads/${UPSTREAM_BRANCH}.tar.gz"
+
+          if curl -fsSL "$PUB" -o upstream.tar.gz; then
+            echo "✅ Public download succeeded"
+          elif [ -n "${GH_PAT}" ]; then
+            echo "⚠️ Public download failed — retrying with GH_PAT (private upstream?)"
+            if curl -fsSL -H "Authorization: Bearer ${GH_PAT}" \
+                 "https://api.github.com/repos/${UPSTREAM_REPO}/tarball/${UPSTREAM_BRANCH}" \
+                 -o upstream.tar.gz; then
+              echo "✅ Authenticated download succeeded"
+            else
+              echo "::error::Both public and authenticated download failed. Check UPSTREAM_REPO / UPSTREAM_BRANCH / GH_PAT."
+              exit 1
+            fi
+          else
+            echo "::error::Public download failed and GH_PAT is not set. If the upstream repo is private, add a GH_PAT secret (PAT with 'repo' scope)."
+            exit 1
+          fi
+
+          if [ ! -s upstream.tar.gz ]; then
+            echo "::error::Downloaded archive is empty"
+            exit 1
+          fi
+
+          # Resolve the upstream SHA for a nice commit message (one cheap API call)
+          if [ -n "${GH_PAT}" ]; then
+            SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_PAT}" \
+              "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" \
+              | jq -r '.sha' | cut -c1-12)
+          else
+            SHA=$(curl -fsSL \
+              "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" \
+              | jq -r '.sha' | cut -c1-12)
+          fi
+          echo "upstream_sha=${SHA}" >> $GITHUB_OUTPUT
+
+          mkdir -p upstream
+          tar xzf upstream.tar.gz -C upstream --strip-components=1
+          rm -f upstream.tar.gz
+
+      - name: "🔀 Sync content (keep our .github)"
         run: |
-          git reset HEAD .github/ 2>/dev/null || true
-          git checkout -- .github/ 2>/dev/null || true
-      
-      - name: Commit and push changes
-        if: steps.merge.outputs.has_changes == 'true'
+          set -euo pipefail
+          # --exclude='.github' protects our workflows AND prevents upstream
+          # workflows from overwriting ours.
+          rsync -a --delete \
+            --exclude='.github' \
+            --exclude='.git' \
+            upstream/ ./
+          rm -rf upstream
+
+          if [ ! -d "repos" ] || ! ls repos/repos*.json >/dev/null 2>&1; then
+            echo "::warning:: repos/*.json not found in upstream — build.yml will need them"
+          fi
+
+          echo "--- diff summary ---"
+          git status --short | head -50
+
+      - name: "💾 Commit & push"
         id: push
         run: |
+          set -euo pipefail
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "ℹ️ No changes"
+            echo "pushed=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          git add -A
+          git reset HEAD -- .github/ >/dev/null 2>&1 || true
+
           if git diff --cached --quiet; then
-            echo "ℹ️ No changes to commit"
+            echo "ℹ️ Nothing staged after .github filter"
             echo "pushed=false" >> $GITHUB_OUTPUT
-          else
-            git commit -m "Sync: merged from ${{ steps.get-upstream.outputs.upstream_repo }}:${{ steps.get-upstream.outputs.upstream_branch }} $(date -u '+%Y-%m-%d %H:%M:%S')"
-            git push origin ${{ github.ref_name }}
-            echo "✅ Changes pushed successfully!"
-            echo "pushed=true" >> $GITHUB_OUTPUT
+            exit 0
           fi
-      
-      - name: Set output
-        id: check-push
-        run: |
-          if [ "${{ steps.push.outputs.pushed }}" == "true" ]; then
-            echo "pushed=true" >> $GITHUB_OUTPUT
-          else
-            echo "pushed=false" >> $GITHUB_OUTPUT
-          fi
+
+          git commit -m "sync: ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${{ steps.download.outputs.upstream_sha }}) [skip ci]"
+
+          # Defensive: rebase on top of any concurrent push to our branch
+          git pull --rebase origin "${TARGET_BRANCH}" || {
+            echo "::warning:: rebase failed; aborting push"
+            exit 1
+          }
+          git push origin "HEAD:${TARGET_BRANCH}"
+
+          echo "✅ Pushed"
+          echo "pushed=true" >> $GITHUB_OUTPUT
 
   trigger:
     needs: sync
     if: needs.sync.outputs.pushed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
     steps:
-      - name: Check if trigger is enabled
-        id: check-trigger
-        run: |
-          if [ "${{ env.TRIGGER_ONLY_ON_CHANGES }}" == "true" ]; then
-            echo "trigger_enabled=true" >> $GITHUB_OUTPUT
-          else
-            echo "trigger_enabled=false" >> $GITHUB_OUTPUT
-          fi
-      
-      - name: Trigger workflow
-        if: steps.check-trigger.outputs.trigger_enabled == 'true'
+      - name: "🚀 Trigger build.yml"
         uses: actions/github-script@v7
         with:
           script: |
             await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              workflow_id: '${{ env.TARGET_WORKFLOW }}',
-              ref: context.ref
+              workflow_id: 'build.yml',
+              ref: '${{ env.TARGET_BRANCH }}'
             });
-            console.log('✅ ${{ env.TARGET_WORKFLOW }} workflow triggered successfully!');
+            console.log('✅ build.yml dispatched on ${{ env.TARGET_BRANCH }}');
