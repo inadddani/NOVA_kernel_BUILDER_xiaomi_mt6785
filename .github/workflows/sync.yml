@@ -7,10 +7,9 @@ on:
 
 env:
   # ⚠️ FILL IN: upstream repo you want to sync content from (owner/name)
-  # Must be the repo that contains repos/repos*.json + the kernel sources.
   UPSTREAM_REPO: 'Nova-Kernels/kernel_xiaomi_mt6785'
   UPSTREAM_BRANCH: 'main'
-  TARGET_BRANCH: 'master'
+  TARGET_BRANCH: 'master'          # ◀── your branch in the target repo
 
 concurrency:
   group: sync-${{ github.ref }}
@@ -28,6 +27,7 @@ jobs:
       - name: "😄 Checkout"
         uses: actions/checkout@v4
         with:
+          ref: ${{ env.TARGET_BRANCH }}
           fetch-depth: 1
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -46,7 +46,7 @@ jobs:
           if [ -n "${GH_PAT}" ]; then
             echo "ℹ️ GH_PAT is set — will use it for the fallback attempt"
           else
-            echo "ℹ️ GH_PAT is NOT set — public-only mode (that's fine for public upstreams)"
+            echo "ℹ️ GH_PAT is NOT set — public-only mode (fine for public upstreams)"
           fi
 
           PUB="https://github.com/${UPSTREAM_REPO}/archive/refs/heads/${UPSTREAM_BRANCH}.tar.gz"
@@ -73,7 +73,6 @@ jobs:
             exit 1
           fi
 
-          # Resolve the upstream SHA for a nice commit message (one cheap API call)
           if [ -n "${GH_PAT}" ]; then
             SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_PAT}" \
               "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" \
@@ -92,19 +91,33 @@ jobs:
       - name: "🔀 Sync content (keep our .github)"
         run: |
           set -euo pipefail
-          # --exclude='.github' protects our workflows AND prevents upstream
-          # workflows from overwriting ours.
+
+          # ── rsync exit 24 = "some files vanished during transfer" — a benign
+          #    race between the file-list scan and the copy. GitHub Actions
+          #    treats exit 24 as fatal under `set -e`, but the sync actually
+          #    succeeded. Tolerate 24 explicitly; any other non-zero still fails.
+          RSYNC_STATUS=0
           rsync -a --delete \
             --exclude='.github' \
             --exclude='.git' \
-            upstream/ ./
+            upstream/ ./ || RSYNC_STATUS=$?
+
+          if [ "$RSYNC_STATUS" -eq 24 ]; then
+            echo "⚠️ rsync reported vanished files (code 24) — benign race, continuing."
+            RSYNC_STATUS=0
+          fi
+          if [ "$RSYNC_STATUS" -ne 0 ]; then
+            echo "::error::rsync failed with exit code $RSYNC_STATUS"
+            exit "$RSYNC_STATUS"
+          fi
+
           rm -rf upstream
 
           if [ ! -d "repos" ] || ! ls repos/repos*.json >/dev/null 2>&1; then
             echo "::warning:: repos/*.json not found in upstream — build.yml will need them"
           fi
 
-          echo "--- diff summary ---"
+          echo "--- diff summary (top 50) ---"
           git status --short | head -50
 
       - name: "💾 Commit & push"
@@ -129,9 +142,8 @@ jobs:
 
           git commit -m "sync: ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${{ steps.download.outputs.upstream_sha }}) [skip ci]"
 
-          # Defensive: rebase on top of any concurrent push to our branch
           git pull --rebase origin "${TARGET_BRANCH}" || {
-            echo "::warning:: rebase failed; aborting push"
+            echo "::error:: rebase failed; aborting push"
             exit 1
           }
           git push origin "HEAD:${TARGET_BRANCH}"
