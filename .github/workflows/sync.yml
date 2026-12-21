@@ -37,56 +37,67 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: "📥 Download upstream (public, then token fallback)"
-        id: download
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: |
-          set -euo pipefail
+  id: download
+  env:
+    GH_PAT: ${{ secrets.GH_PAT }}
+  run: |
+    set -euo pipefail
 
-          if [ -n "${GH_PAT}" ]; then
-            echo "ℹ️ GH_PAT is set — will use it for the fallback attempt"
-          else
-            echo "ℹ️ GH_PAT is NOT set — public-only mode (fine for public upstreams)"
-          fi
+    if [ -n "${GH_PAT}" ]; then
+      echo "ℹ️ GH_PAT is set — will use it for the fallback attempt"
+    else
+      echo "ℹ️ GH_PAT is NOT set — public-only mode (fine for public upstreams)"
+    fi
 
-          PUB="https://github.com/${UPSTREAM_REPO}/archive/refs/heads/${UPSTREAM_BRANCH}.tar.gz"
+    PUB="https://github.com/${UPSTREAM_REPO}/archive/refs/heads/${UPSTREAM_BRANCH}.tar.gz"
 
-          if curl -fsSL "$PUB" -o upstream.tar.gz; then
-            echo "✅ Public download succeeded"
-          elif [ -n "${GH_PAT}" ]; then
-            echo "⚠️ Public download failed — retrying with GH_PAT (private upstream?)"
-            if curl -fsSL -H "Authorization: Bearer ${GH_PAT}" \
-                 "https://api.github.com/repos/${UPSTREAM_REPO}/tarball/${UPSTREAM_BRANCH}" \
-                 -o upstream.tar.gz; then
-              echo "✅ Authenticated download succeeded"
-            else
-              echo "::error::Both public and authenticated download failed. Check UPSTREAM_REPO / UPSTREAM_BRANCH / GH_PAT."
-              exit 1
-            fi
-          else
-            echo "::error::Public download failed and GH_PAT is not set. If the upstream repo is private, add a GH_PAT secret (PAT with 'repo' scope)."
-            exit 1
-          fi
+    if curl -fsSL "$PUB" -o upstream.tar.gz; then
+      echo "✅ Public download succeeded"
+    elif [ -n "${GH_PAT}" ]; then
+      echo "⚠️ Public download failed — retrying with GH_PAT (private upstream?)"
+      if curl -fsSL -H "Authorization: Bearer ${GH_PAT}" \
+           "https://api.github.com/repos/${UPSTREAM_REPO}/tarball/${UPSTREAM_BRANCH}" \
+           -o upstream.tar.gz; then
+        echo "✅ Authenticated download succeeded"
+      else
+        echo "::error::Both public and authenticated download failed. Check UPSTREAM_REPO / UPSTREAM_BRANCH / GH_PAT."
+        exit 1
+      fi
+    else
+      echo "::error::Public download failed and GH_PAT is not set. If the upstream repo is private, add a GH_PAT secret (PAT with 'repo' scope)."
+      exit 1
+    fi
 
-          if [ ! -s upstream.tar.gz ]; then
-            echo "::error::Downloaded archive is empty"
-            exit 1
-          fi
+    if [ ! -s upstream.tar.gz ]; then
+      echo "::error::Downloaded archive is empty"
+      exit 1
+    fi
 
-          if [ -n "${GH_PAT}" ]; then
-            SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_PAT}" \
-              "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" \
-              | jq -r '.sha' | cut -c1-12)
-          else
-            SHA=$(curl -fsSL \
-              "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" \
-              | jq -r '.sha' | cut -c1-12)
-          fi
-          echo "upstream_sha=${SHA}" >> $GITHUB_OUTPUT
+    # Resolve SHA via `git ls-remote` (git protocol, NOT the REST API).
+    # The REST API at api.github.com is rate-limited to 60 req/hour for
+    # unauthenticated callers — that's why the previous curl got 403.
+    SHA=$(git ls-remote \
+            "https://github.com/${UPSTREAM_REPO}.git" \
+            "refs/heads/${UPSTREAM_BRANCH}" 2>/dev/null | awk '{print $1}')
 
-          mkdir -p upstream
-          tar xzf upstream.tar.gz -C upstream --strip-components=1
-          rm -f upstream.tar.gz
+    if [ -z "$SHA" ] && [ -n "${GH_PAT}" ]; then
+      SHA=$(git -c http.extraHeader="Authorization: Bearer ${GH_PAT}" ls-remote \
+              "https://github.com/${UPSTREAM_REPO}.git" \
+              "refs/heads/${UPSTREAM_BRANCH}" 2>/dev/null | awk '{print $1}')
+    fi
+
+    if [ -z "$SHA" ]; then
+      echo "⚠️ Could not resolve upstream SHA — using timestamp fallback"
+      SHA="unknown-$(date -u +%Y%m%d%H%M)"
+    fi
+
+    SHA="${SHA:0:12}"
+    echo "upstream_sha=${SHA}" >> $GITHUB_OUTPUT
+    echo "upstream SHA: $SHA"
+
+    mkdir -p upstream
+    tar xzf upstream.tar.gz -C upstream --strip-components=1
+    rm -f upstream.tar.gz
 
       - name: "🔀 Sync content (keep our .github)"
         run: |
