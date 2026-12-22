@@ -23,6 +23,7 @@ jobs:
       contents: write
     outputs:
       pushed: ${{ steps.push.outputs.pushed }}
+      have_repos: ${{ steps.verify.outputs.have }}
     steps:
       - name: "😄 Checkout"
         uses: actions/checkout@v4
@@ -75,9 +76,9 @@ jobs:
 
           # Resolve SHA via `git ls-remote` (git protocol, NOT the REST API).
           # api.github.com is rate-limited to 60 req/hour unauthenticated, and
-          # GitHub-hosted runners share IPs → the previous `curl api.github.com`
-          # call was hitting 403 constantly. `git ls-remote` has no such limit
-          # for public repos and works without GH_PAT.
+          # GitHub-hosted runners share IPs → `curl api.github.com/commits/...`
+          # was hitting 403 constantly. `git ls-remote` has no such limit for
+          # public repos and works without GH_PAT.
           SHA=$(git ls-remote \
                   "https://github.com/${UPSTREAM_REPO}.git" \
                   "refs/heads/${UPSTREAM_BRANCH}" 2>/dev/null | awk '{print $1}')
@@ -97,26 +98,67 @@ jobs:
           echo "upstream_sha=${SHA}" >> $GITHUB_OUTPUT
           echo "upstream SHA: $SHA"
 
-          mkdir -p upstream
-          tar xzf upstream.tar.gz -C upstream --strip-components=1
+          # ── Extract OUTSIDE the repo root, into $RUNNER_TEMP.
+          #    If we extract into ./upstream, rsync's --delete sees ./upstream
+          #    as a destination file that isn't in the source content list →
+          #    deletes the source mid-copy ("file has vanished" /
+          #    "cannot delete non-empty directory: upstream").
+          UPSTREAM_DIR="${RUNNER_TEMP}/upstream"
+          rm -rf "$UPSTREAM_DIR"
+          mkdir -p "$UPSTREAM_DIR"
+          tar xzf upstream.tar.gz -C "$UPSTREAM_DIR" --strip-components=1
           rm -f upstream.tar.gz
 
+          echo "upstream_dir=${UPSTREAM_DIR}" >> $GITHUB_OUTPUT
+          echo "extracted $(find "$UPSTREAM_DIR" -type f | wc -l) files into $UPSTREAM_DIR"
+
+      - name: "🔍 Verify upstream looks sane"
+        id: verify
+        env:
+          UPSTREAM_DIR: ${{ steps.download.outputs.upstream_dir }}
+        run: |
+          set -euo pipefail
+          FILE_COUNT=$(find "$UPSTREAM_DIR" -type f -o -type l | wc -l)
+          echo "ℹ️ Upstream has $FILE_COUNT files/symlinks."
+
+          if [ "$FILE_COUNT" -lt 10 ]; then
+            echo "::warning:: Only $FILE_COUNT files — UPSTREAM_BRANCH may be a stub or UPSTREAM_REPO is wrong."
+            find "$UPSTREAM_DIR" -maxdepth 2 | sort | head -50 || true
+          fi
+
+          if [ -d "${UPSTREAM_DIR}/repos" ] && ls "${UPSTREAM_DIR}"/repos/repos*.json >/dev/null 2>&1; then
+            echo "✅ repos/repos*.json present in upstream"
+            echo "have=true" >> $GITHUB_OUTPUT
+          else
+            echo "::warning:: repos/repos*.json missing in upstream — build.yml will NOT be triggered."
+            echo "have=false" >> $GITHUB_OUTPUT
+          fi
+
       - name: "🔀 Sync content (keep our .github)"
+        env:
+          UPSTREAM_DIR: ${{ steps.download.outputs.upstream_dir }}
         run: |
           set -euo pipefail
 
-          # rsync exit 24 = "some files vanished during transfer" — a benign
-          # race between the file-list scan and the copy. GitHub Actions treats
-          # exit 24 as fatal under `set -e`, but the sync actually succeeded.
-          # Tolerate 24 explicitly; any other non-zero still fails.
+          if [ -z "${UPSTREAM_DIR:-}" ] || [ ! -d "$UPSTREAM_DIR" ]; then
+            echo "::error::UPSTREAM_DIR not set or missing — did the download step fail?"
+            exit 1
+          fi
+
+          # rsync exit 24 = "some files vanished during transfer" — benign race.
+          # Tolerate 24 as a warning; any other non-zero is fatal.
+          #
+          # Leading '/' on excludes → root-only match. Protects ./.github from
+          # being overwritten by upstream's .github, without excluding nested
+          # .github dirs inside submodule-like content if any exist later.
           RSYNC_STATUS=0
           rsync -a --delete \
-            --exclude='.github' \
-            --exclude='.git' \
-            upstream/ ./ || RSYNC_STATUS=$?
+            --exclude='/.github' \
+            --exclude='/.git' \
+            "${UPSTREAM_DIR}/" ./ || RSYNC_STATUS=$?
 
           if [ "$RSYNC_STATUS" -eq 24 ]; then
-            echo "⚠️ rsync reported vanished files (code 24) — benign race, continuing."
+            echo "⚠️ rsync code 24 (benign vanished-file race) — continuing."
             RSYNC_STATUS=0
           fi
           if [ "$RSYNC_STATUS" -ne 0 ]; then
@@ -124,11 +166,7 @@ jobs:
             exit "$RSYNC_STATUS"
           fi
 
-          rm -rf upstream
-
-          if [ ! -d "repos" ] || ! ls repos/repos*.json >/dev/null 2>&1; then
-            echo "::warning:: repos/*.json not found in upstream — build.yml will need them"
-          fi
+          rm -rf "$UPSTREAM_DIR"
 
           echo "--- diff summary (top 50) ---"
           git status --short | head -50
@@ -166,7 +204,7 @@ jobs:
 
   trigger:
     needs: sync
-    if: needs.sync.outputs.pushed == 'true'
+    if: needs.sync.outputs.pushed == 'true' && needs.sync.outputs.have_repos == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
